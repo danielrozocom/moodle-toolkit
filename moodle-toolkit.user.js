@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Moodle Toolkit (Encuestas / Moodle / SCORM / Quiz)
 // @namespace   http://tampermonkey.net/
-// @version     7.3
+// @version     7.4
 // @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Copiador y Descargador de MP3.
 // @author      Daniel Josue Rozo Vargas - www.danielrozo.com
 // @icon        https://moodle.org/favicon.ico
@@ -20,13 +20,34 @@
         return;
     }
 
+    // Descartar inmediatamente si se trata de un documento estático, visor nativo (PDF) o descarga
+    const isStandaloneMediaOrDocument = () => {
+        try {
+            if (document.contentType && !document.contentType.includes('html') && !document.contentType.includes('xml')) {
+                return true;
+            }
+            const cleanUrl = window.location.href.split('?')[0].split('#')[0].toLowerCase();
+            if (/\.(pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|mp4|webm|mkv|avi|mov|mp3|wav|ogg|m4a|png|jpe?g|gif|webp|svg|ico)$/i.test(cleanUrl)) {
+                return true;
+            }
+            if (document.querySelector('embed[type="application/pdf"], embed#plugin, embed[name="plugin"], [type="application/pdf"]')) {
+                return true;
+            }
+        } catch (e) { /* noop */ }
+        return false;
+    };
+
+    if (isStandaloneMediaOrDocument()) {
+        return;
+    }
+
     // --- Guardia de sesión: redirige a login cuando no hay sesión o se cae en ?redirect=0 ---
     const SessionGuard = {
         loginUrl: 'https://virtual.unipiloto.edu.co/login/index.php',
         isMoodle() { return window.location.hostname.includes('virtual.unipiloto.edu.co'); },
         isLoginPage() { return window.location.pathname.includes('/login/index.php'); },
         redirect() {
-            if (this.isLoginPage()) return;
+            if (this.isLoginPage() || isStandaloneMediaOrDocument()) return;
             try { window.location.replace(this.loginUrl); } catch (e) { window.location.href = this.loginUrl; }
         },
         hasRedirectZero() {
@@ -40,7 +61,7 @@
             return document.querySelector('.usermenu, #usernavigation, a[href*="/user/profile.php"], [data-userid], .usr-picture, .logininfo a[href*="logout"]') !== null;
         },
         checkSession() {
-            if (!this.isMoodle() || this.isLoginPage()) return false;
+            if (!this.isMoodle() || this.isLoginPage() || isStandaloneMediaOrDocument()) return false;
             const bodyText = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
             const noSessionMarkers = [
                 'no ha iniciado sesión', 'you are not logged in', 'not logged in',
@@ -1819,7 +1840,20 @@
 
         const PageDetector = {
             detect() {
-                const fullBodyText = document.body.innerText;
+                if (isStandaloneMediaOrDocument()) {
+                    return {
+                        needsTimer: false,
+                        hasScorm: false,
+                        hasSurveys: false,
+                        isLessonPage: false,
+                        isQuizReview: false,
+                        isQuizAttempt: false,
+                        isQuizView: false,
+                        isMoodleQuiz: false
+                    };
+                }
+
+                const fullBodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
                 const lowerBodyText = fullBodyText.toLowerCase();
                 const currentUrl = window.location.href;
 
@@ -1832,11 +1866,12 @@
                     lowerBodyText.includes('completado') ||
                     document.querySelector('.completion-icon, [title*="Hecho"], .badge-success') !== null;
 
+                const hasScormApi = ScormModule.findApi(window) !== null;
                 const hasScorm = !isMoodleQuiz && (
                     currentUrl.includes('/mod/scorm/') ||
-                    currentUrl.includes('player.php') ||
-                    (window.opener !== null && !currentUrl.includes('/mod/quiz/')) ||
-                    document.querySelector('iframe[src*="scorm"], iframe[src*="genially"], #scorm_object') !== null
+                    (currentUrl.includes('player.php') && !currentUrl.includes('/mod/quiz/')) ||
+                    document.querySelector('iframe[src*="scorm"], iframe[src*="genially"], #scorm_object, #scormpage, #scorm_content') !== null ||
+                    hasScormApi
                 );
 
                 const isBanWebSurvey = window.location.hostname.includes('tierra.unipiloto.edu.co') && (
@@ -2031,7 +2066,7 @@
             render(flags) {
                 if (document.getElementById(this.panelId)) return;
                 const isMoodleOrBanWeb = window.location.hostname.includes('unipiloto.edu.co');
-                if (!isMoodleOrBanWeb) return;
+                if (!isMoodleOrBanWeb || isStandaloneMediaOrDocument()) return;
 
                 if (!flags.isLessonPage && !flags.needsTimer && !flags.hasScorm && !flags.hasSurveys && !flags.isQuizReview && !flags.isQuizAttempt && !flags.isQuizView) return;
 

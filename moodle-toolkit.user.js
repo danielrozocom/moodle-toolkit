@@ -321,56 +321,126 @@
         };
 
         const GraderModule = {
-            moodleScoreMap: { '5': '1', '4': '2', '3': '3', '2': '4', '1': '5' },
-            scoreIndexMap: { '5': 0, '4': 1, '3': 2, '2': 3, '1': 4 },
+            findBestRadio(radios, targetScore) {
+                if (!radios || radios.length === 0) return null;
+                if (radios.length === 1) return radios[0];
+
+                const targetStr = String(targetScore);
+                const targetNum = parseInt(targetScore, 10);
+
+                // Mapeo cualitativo de palabras clave por nota
+                const qualitativeKeywords = {
+                    5: [/\b(excelente|totalmente de acuerdo|muy de acuerdo|siempre|muy satisfecho|completamente|óptimo)\b/i],
+                    4: [/\b(bueno|de acuerdo|casi siempre|frecuentemente|satisfecho)\b/i],
+                    3: [/\b(regular|neutral|ni de acuerdo ni en desacuerdo|a veces|indiferente|medio|aceptable)\b/i],
+                    2: [/\b(malo|en desacuerdo|pocas veces|casi nunca|insatisfecho)\b/i],
+                    1: [/\b(deficiente|muy malo|totalmente en desacuerdo|muy en desacuerdo|nunca|muy insatisfecho|pésimo)\b/i]
+                };
+
+                const getDetails = (radio) => {
+                    let text = '';
+                    if (radio.id) {
+                        try {
+                            const lbl = document.querySelector(`label[for="${CSS.escape(radio.id)}"]`);
+                            if (lbl) text += ' ' + lbl.innerText;
+                        } catch (e) { /* noop */ }
+                    }
+                    const parentLabel = radio.closest('label');
+                    if (parentLabel) text += ' ' + parentLabel.innerText;
+
+                    const cell = radio.closest('td, .form-check, .feedback-item-multichoice, div, li, p');
+                    if (radio.nextSibling && radio.nextSibling.textContent) {
+                        text += ' ' + radio.nextSibling.textContent;
+                    }
+                    if (cell) {
+                        text += ' ' + cell.innerText;
+                    }
+
+                    const value = (radio.value || '').trim();
+                    return {
+                        radio,
+                        value,
+                        text: text.replace(/\s+/g, ' ').trim()
+                    };
+                };
+
+                const parsed = radios.map(getDetails);
+
+                // 1. Coincidencia numérica exacta en el atributo 'value'
+                const valueMatch = parsed.find(p => {
+                    if (p.value === targetStr) return true;
+                    if (p.value.endsWith('-' + targetStr) || p.value.endsWith('_' + targetStr)) return true;
+                    if (p.value.startsWith(targetStr + '-') || p.value.startsWith(targetStr + '_')) return true;
+                    return false;
+                });
+                if (valueMatch) return valueMatch.radio;
+
+                // 2. Coincidencia numérica en el texto o etiqueta
+                // Coincide con "5", "5.", "5 - Excelente", "5 (Excelente)", "(5)", etc.
+                const textNumRegex = new RegExp('(?:^|[\\s\\(\\-\\[])' + targetStr + '(?:$|[\\s\\.\\-\\:\\)\\]\\/])');
+                const textNumMatch = parsed.find(p => textNumRegex.test(p.text));
+                if (textNumMatch) return textNumMatch.radio;
+
+                // 3. Coincidencia semántica / cualitativa por palabras clave
+                const patterns = qualitativeKeywords[targetNum] || [];
+                for (const pat of patterns) {
+                    const kwMatch = parsed.find(p => pat.test(p.text) || pat.test(p.value));
+                    if (kwMatch) return kwMatch.radio;
+                }
+
+                // 4. Orientación de escala posicional (ascendente 1..N vs descendente N..1)
+                const firstText = (parsed[0].text + ' ' + parsed[0].value).toLowerCase();
+                const lastText = (parsed[parsed.length - 1].text + ' ' + parsed[parsed.length - 1].value).toLowerCase();
+
+                const firstIs1 = /\b1\b/.test(firstText) || /deficiente|nunca|malo/.test(firstText);
+                const lastIs5 = /\b5\b/.test(lastText) || /excelente|siempre/.test(lastText);
+
+                const firstIs5 = /\b5\b/.test(firstText) || /excelente|siempre/.test(firstText);
+                const lastIs1 = /\b1\b/.test(lastText) || /deficiente|nunca|malo/.test(lastText);
+
+                if (firstIs5 || lastIs1) {
+                    // Escala descendente: índice 0 es 5, índice final es 1
+                    const idx = Math.min(radios.length - 1, Math.max(0, Math.round((5 - targetNum) / 4 * (radios.length - 1))));
+                    return radios[idx];
+                }
+
+                // Escala ascendente estándar (BanWeb y la gran mayoría): índice 0 es 1, índice final es 5
+                const idx = Math.min(radios.length - 1, Math.max(0, Math.round((targetNum - 1) / 4 * (radios.length - 1))));
+                return radios[idx] || radios[0];
+            },
 
             execute() {
                 const targetValue = document.getElementById('select-nota-toolkit')?.value || '5';
                 let selectedCount = 0;
-                const isMoodlePlatform = window.location.hostname.includes('virtual.unipiloto.edu.co');
 
-                if (isMoodlePlatform) {
-                    const realValue = this.moodleScoreMap[targetValue];
-                    document.querySelectorAll(`input[type="radio"][value="${realValue}"]`).forEach(radio => {
-                        if (radio.closest('.feedback-item-multichoice') || radio.closest('.form-check-inline')) {
-                            if (!radio.checked) {
-                                radio.checked = true;
-                                radio.dispatchEvent(new Event('change', { bubbles: true }));
-                                radio.click();
-                                selectedCount++;
-                            }
-                        }
-                    });
-                } else {
-                    const groups = {};
-                    document.querySelectorAll('input[type="radio"]').forEach(radio => {
-                        if (!groups[radio.name]) groups[radio.name] = [];
-                        groups[radio.name].push(radio);
-                    });
+                // Agrupar todos los radio buttons del formulario por su nombre
+                const groups = {};
+                document.querySelectorAll('input[type="radio"]').forEach(radio => {
+                    if (radio.disabled) return;
+                    const name = radio.name || 'unnamed';
+                    if (!groups[name]) groups[name] = [];
+                    groups[name].push(radio);
+                });
 
-                    const targetIdx = this.scoreIndexMap[targetValue] ?? 0;
-                    Object.values(groups).forEach(radiosInGroup => {
-                        if (radiosInGroup.length >= 4) {
-                            const radioToSelect = radiosInGroup[targetIdx] || radiosInGroup[0];
-                            if (radioToSelect) {
-                                radioToSelect.checked = true;
-                                radioToSelect.dispatchEvent(new Event('change', { bubbles: true }));
-                                radioToSelect.dispatchEvent(new Event('click', { bubbles: true }));
-                                selectedCount++;
-                            }
-                        } else {
-                            const match = radiosInGroup.find(r => r.value.endsWith(`-${targetValue}`) || r.value === targetValue);
-                            if (match) {
-                                match.checked = true;
-                                match.dispatchEvent(new Event('change', { bubbles: true }));
-                                match.dispatchEvent(new Event('click', { bubbles: true }));
-                                selectedCount++;
-                            }
-                        }
-                    });
-                }
+                Object.values(groups).forEach(radiosInGroup => {
+                    // En Moodle, filtrar radios que no pertenezcan a la encuesta si hay otros controles en la página
+                    const isMoodle = window.location.hostname.includes('virtual.unipiloto.edu.co');
+                    if (isMoodle) {
+                        const inSurvey = radiosInGroup.some(r => r.closest('.feedback-item-multichoice, .form-check-inline, .form-check, [class*="feedback_item"]'));
+                        if (!inSurvey && radiosInGroup.length < 3) return;
+                    }
 
-                alert(`✅ ¡Listo! Se marcaron ${selectedCount} respuestas con la nota seleccionada.`);
+                    const radioToSelect = this.findBestRadio(radiosInGroup, targetValue);
+                    if (radioToSelect) {
+                        radioToSelect.checked = true;
+                        radioToSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                        radioToSelect.dispatchEvent(new Event('input', { bubbles: true }));
+                        radioToSelect.click();
+                        selectedCount++;
+                    }
+                });
+
+                alert(`✅ ¡Listo! Se marcaron ${selectedCount} respuestas con la nota ${targetValue}.`);
                 window.scrollTo(0, document.body.scrollHeight);
             }
         };

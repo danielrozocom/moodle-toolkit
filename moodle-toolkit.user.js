@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Moodle Toolkit (Encuestas / Moodle / SCORM / Quiz)
 // @namespace   http://tampermonkey.net/
-// @version     7.6
+// @version     7.8
 // @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Copiador y Descargador de MP3.
 // @author      Daniel Josue Rozo Vargas - www.danielrozo.com
 // @icon        https://moodle.org/favicon.ico
@@ -339,47 +339,62 @@
 
                 const getDetails = (radio) => {
                     let text = '';
+                    // 1. Etiqueta explícita mediante for="id"
                     if (radio.id) {
                         try {
                             const lbl = document.querySelector(`label[for="${CSS.escape(radio.id)}"]`);
-                            if (lbl) text += ' ' + lbl.innerText;
+                            if (lbl && lbl.innerText.trim()) text = lbl.innerText.trim();
                         } catch (e) { /* noop */ }
                     }
-                    const parentLabel = radio.closest('label');
-                    if (parentLabel) text += ' ' + parentLabel.innerText;
-
-                    const cell = radio.closest('td, .form-check, .feedback-item-multichoice, div, li, p');
-                    if (radio.nextSibling && radio.nextSibling.textContent) {
-                        text += ' ' + radio.nextSibling.textContent;
+                    // 2. Etiqueta envolvente directa (<label><input ...> 1</label>)
+                    if (!text) {
+                        const parentLabel = radio.closest('label');
+                        if (parentLabel && parentLabel.innerText.trim()) text = parentLabel.innerText.trim();
                     }
-                    if (cell) {
-                        text += ' ' + cell.innerText;
+                    // 3. Contenedor de opción Moodle (.form-check-label)
+                    if (!text) {
+                        const formCheck = radio.closest('.form-check, .form-check-inline');
+                        const lbl = formCheck?.querySelector('.form-check-label, label');
+                        if (lbl && lbl.innerText.trim()) text = lbl.innerText.trim();
+                    }
+                    // 4. Texto hermano inmediato (ej. BanWeb: <input ...> 1<br>)
+                    if (!text && radio.nextSibling && radio.nextSibling.textContent) {
+                        const siblingText = radio.nextSibling.textContent.trim();
+                        if (siblingText) text = siblingText;
+                    }
+                    // 5. Envoltorio específico mínimo (span.feedback_item_radio_label)
+                    if (!text) {
+                        const tightSpan = radio.closest('span.feedback_item_radio_label, span');
+                        if (tightSpan && tightSpan.innerText.trim()) text = tightSpan.innerText.trim();
                     }
 
-                    const value = (radio.value || '').trim();
+                    const rawVal = (radio.value || '').trim();
                     return {
                         radio,
-                        value,
+                        value: rawVal,
                         text: text.replace(/\s+/g, ' ').trim()
                     };
                 };
 
                 const parsed = radios.map(getDetails);
 
-                // 1. Coincidencia numérica exacta en el atributo 'value'
+                // 1. Coincidencia por etiqueta de la opción (ej. "5", "5.", "5 - Excelente")
+                // Se prioriza la etiqueta limpia para evitar confundir IDs o números de pregunta
+                const textExactMatch = parsed.find(p => p.text === targetStr);
+                if (textExactMatch) return textExactMatch.radio;
+
+                const textPrefixRegex = new RegExp('^' + targetStr + '(?:\\b|[\\.\\-\\:\\)\\s\\/])');
+                const textPrefixMatch = parsed.find(p => textPrefixRegex.test(p.text));
+                if (textPrefixMatch) return textPrefixMatch.radio;
+
+                // 2. Coincidencia numérica en el atributo 'value' (valor directo o sufijo de puntuación, NUNCA prefijo)
+                // En BanWeb las opciones son "5-1", "5-2", "5-5" donde el PRIMER número es la pregunta y el ÚLTIMO la nota.
                 const valueMatch = parsed.find(p => {
                     if (p.value === targetStr) return true;
                     if (p.value.endsWith('-' + targetStr) || p.value.endsWith('_' + targetStr)) return true;
-                    if (p.value.startsWith(targetStr + '-') || p.value.startsWith(targetStr + '_')) return true;
                     return false;
                 });
                 if (valueMatch) return valueMatch.radio;
-
-                // 2. Coincidencia numérica en el texto o etiqueta
-                // Coincide con "5", "5.", "5 - Excelente", "5 (Excelente)", "(5)", etc.
-                const textNumRegex = new RegExp('(?:^|[\\s\\(\\-\\[])' + targetStr + '(?:$|[\\s\\.\\-\\:\\)\\]\\/])');
-                const textNumMatch = parsed.find(p => textNumRegex.test(p.text));
-                if (textNumMatch) return textNumMatch.radio;
 
                 // 3. Coincidencia semántica / cualitativa por palabras clave
                 const patterns = qualitativeKeywords[targetNum] || [];

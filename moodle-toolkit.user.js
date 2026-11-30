@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Moodle Toolkit (Encuestas / Moodle / SCORM / Quiz)
 // @namespace   http://tampermonkey.net/
-// @version     7.4
+// @version     7.5
 // @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Copiador y Descargador de MP3.
 // @author      Daniel Josue Rozo Vargas - www.danielrozo.com
 // @icon        https://moodle.org/favicon.ico
@@ -41,53 +41,273 @@
         return;
     }
 
-    // --- Guardia de sesión: redirige a login cuando no hay sesión o se cae en ?redirect=0 ---
+    // Rastrear el último enlace pulsado dentro de Moodle para preservar la URL de destino deseada
+    document.addEventListener('click', (e) => {
+        try {
+            const a = e.target.closest('a[href]');
+            if (a && a.href && a.href.includes('virtual.unipiloto.edu.co')) {
+                const u = a.href;
+                if (!u.includes('/login/') && !u.includes('logout.php') && !u.includes('javascript:') && !u.includes('#')) {
+                    sessionStorage.setItem('moodle_toolkit_last_clicked_url', u);
+                    sessionStorage.setItem('moodle_toolkit_last_clicked_time', String(Date.now()));
+                }
+            }
+        } catch (e) { /* noop */ }
+    }, true);
+
+    // --- Guardia de sesión: redirige a login cuando no hay sesión o se cae en ?redirect=0 o enrol/index.php como invitado ---
     const SessionGuard = {
         loginUrl: 'https://virtual.unipiloto.edu.co/login/index.php',
         isMoodle() { return window.location.hostname.includes('virtual.unipiloto.edu.co'); },
-        isLoginPage() { return window.location.pathname.includes('/login/index.php'); },
-        redirect() {
-            if (this.isLoginPage() || isStandaloneMediaOrDocument()) return;
-            try { window.location.replace(this.loginUrl); } catch (e) { window.location.href = this.loginUrl; }
+        isLoginPage() { return window.location.pathname.includes('/login/'); },
+
+        isLoggedIn() {
+            // Un usuario con sesión real SIEMPRE tiene enlace de cerrar sesión (logout.php)
+            if (document.querySelector('a[href*="/login/logout.php"], a[href*="logout.php"]')) {
+                return true;
+            }
+            // Si la clase notloggedin está presente, NO hay sesión autenticada
+            if (document.body && document.body.classList.contains('notloggedin')) {
+                return false;
+            }
+            // Verificar configuración de Moodle en JS (M.cfg.userId)
+            if (typeof window.M !== 'undefined' && window.M?.cfg && typeof window.M.cfg.userId !== 'undefined') {
+                const uid = Number(window.M.cfg.userId);
+                // 0: no logueado, 1: usuario invitado (guest)
+                if (uid > 1) return true;
+                if (uid === 0 || uid === 1) return false;
+            }
+            // Indicador de usuario invitado o visitante en el DOM
+            if (document.querySelector('[data-userid="1"], [data-userid="0"]')) {
+                return false;
+            }
+            // Si hay enlace de login explícito en la barra de usuario / logininfo, no está logueado
+            if (document.querySelector('.logininfo a[href*="/login/index.php"], .usermenu a[href*="/login/index.php"], [data-action="login"]')) {
+                return false;
+            }
+            // Menú de usuario con texto de invitado o acceder
+            const userMenu = document.querySelector('.usermenu, #usernavigation');
+            if (userMenu) {
+                const text = userMenu.innerText.toLowerCase();
+                if (text.includes('invitado') || text.includes('guest') || text.includes('acceder') || text.includes('log in') || text.includes('entrar')) {
+                    return false;
+                }
+                return true;
+            }
+            return false;
         },
+
         hasRedirectZero() {
             if (!this.isMoodle() || this.isLoginPage()) return false;
             const path = window.location.pathname.replace(/\/+$/, '') || '/';
             const qs = window.location.search;
             return (path === '' || path === '/') && /[?&]redirect=0(?:&|$)/.test(qs);
         },
-        isLoggedIn() {
-            // Indicadores de usuario autenticado en la página
-            return document.querySelector('.usermenu, #usernavigation, a[href*="/user/profile.php"], [data-userid], .usr-picture, .logininfo a[href*="logout"]') !== null;
+
+        getTargetUrl() {
+            // 1. Revisar si el usuario cliqueó recientemente un enlace legítimo de Moodle (hace menos de 60 segundos)
+            const lastClicked = sessionStorage.getItem('moodle_toolkit_last_clicked_url');
+            const lastTime = parseInt(sessionStorage.getItem('moodle_toolkit_last_clicked_time') || '0', 10);
+            const isRecent = (Date.now() - lastTime) < 60000;
+            if (isRecent && lastClicked && !lastClicked.includes('/login/') && !lastClicked.includes('logout.php') && !lastClicked.includes('/enrol/index.php')) {
+                return lastClicked;
+            }
+
+            // 2. Revisar si hay un enlace a login en la página que especifique wantsurl o returnurl
+            const loginLink = document.querySelector('a[href*="/login/index.php"], a[href*="/login/"]');
+            if (loginLink) {
+                try {
+                    const u = new URL(loginLink.href, window.location.href);
+                    const w = u.searchParams.get('wantsurl') || u.searchParams.get('returnurl');
+                    if (w && !w.includes('/enrol/index.php')) return w;
+                } catch (e) { /* noop */ }
+            }
+
+            // 3. Si estamos en enrol/index.php y no tenemos un lastClicked previo, NO fijamos enrol/index.php
+            // para permitir que el servidor Moodle aplique su $SESSION->wantsurl original (ej. mod/assign/view.php)
+            if (window.location.pathname.includes('/enrol/index.php')) {
+                return null;
+            }
+
+            // 4. En cualquier otra página protegida donde se haya perdido la sesión, usar la URL actual
+            const currentUrl = window.location.href;
+            if (!currentUrl.includes('/login/') && !currentUrl.includes('logout.php')) {
+                return currentUrl;
+            }
+
+            return null;
         },
+
         checkSession() {
             if (!this.isMoodle() || this.isLoginPage() || isStandaloneMediaOrDocument()) return false;
+
+            // Si está verificado como logueado con sesión real, no hay nada que hacer
+            if (this.isLoggedIn()) return false;
+
+            const path = window.location.pathname.replace(/\/+$/, '') || '/';
             const bodyText = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
+
+            // Marcadores de sesión cerrada o usuario invitado
             const noSessionMarkers = [
                 'no ha iniciado sesión', 'you are not logged in', 'not logged in',
                 'sesión expirada', 'session expired', 'session timed out', 'sesión ha expirado',
                 'debe iniciar sesión', 'you must be logged', 'login required',
                 'no está usted autenticado', 'not authenticated',
-                'usted no ha iniciado sesión'
+                'usted no ha iniciado sesión', 'usted no se ha identificado', 'no se ha identificado',
+                'usted está usando actualmente el acceso para invitados',
+                'usted se ha identificado como invitado',
+                'los invitados no pueden entrar a este curso', 'guests cannot access this course',
+                'no puede matricularse en este curso como invitado',
+                'para acceder a este curso debe matricularse'
             ];
             if (noSessionMarkers.some(m => bodyText.includes(m))) return true;
-            // Si estamos en redirect=0 y no hay menú de usuario (o hay enlace de login), no hay sesión
-            if (this.hasRedirectZero()) {
-                const hasLoginLink = /login/i.test(document.body?.innerText || '') &&
-                    (document.querySelector('a[href*="/login/"], button[data-action="login"]') !== null);
-                if (!this.isLoggedIn() || hasLoginLink) return true;
+
+            // Si cayó en enrol/index.php sin sesión activa
+            if (path.includes('/enrol/index.php')) {
+                return true;
             }
+
+            // Si cayó en la raíz con ?redirect=0
+            if (this.hasRedirectZero()) {
+                return true;
+            }
+
+            // Si hay enlace de login explícito en la interfaz y está en un área protegida (cursos, módulos, notas, etc.)
+            const hasLoginAction = document.querySelector('.logininfo a[href*="/login/index.php"], .usermenu a[href*="/login/index.php"], [data-action="login"]') !== null;
+            if (hasLoginAction) {
+                const isProtectedArea = path.includes('/mod/') || path.includes('/course/') || path.includes('/user/') || path.includes('/grade/') || path.includes('/calendar/');
+                if (isProtectedArea) return true;
+            }
+
             return false;
         },
+
+        redirect(targetUrl = null) {
+            if (this.isLoginPage() || isStandaloneMediaOrDocument()) return;
+
+            // Protección contra bucles de redirección (máximo 3 en 10 segundos)
+            const now = Date.now();
+            let history = [];
+            try {
+                history = JSON.parse(sessionStorage.getItem('moodle_toolkit_redirect_history') || '[]');
+            } catch (e) { history = []; }
+            const recent = history.filter(ts => (now - ts) < 10000);
+            if (recent.length >= 3) {
+                console.warn('⚡ Moodle Toolkit | Límite de redirecciones alcanzado para evitar bucle.');
+                return;
+            }
+            recent.push(now);
+            try { sessionStorage.setItem('moodle_toolkit_redirect_history', JSON.stringify(recent)); } catch (e) { /* noop */ }
+
+            let dest = this.loginUrl;
+            if (targetUrl) {
+                try { sessionStorage.setItem('moodle_toolkit_target_after_login', targetUrl); } catch (e) { /* noop */ }
+                try {
+                    const u = new URL(this.loginUrl);
+                    u.searchParams.set('wantsurl', targetUrl);
+                    dest = u.toString();
+                } catch (e) {
+                    dest = `${this.loginUrl}?wantsurl=${encodeURIComponent(targetUrl)}`;
+                }
+            }
+
+            try { window.location.replace(dest); } catch (e) { window.location.href = dest; }
+        },
+
+        handleLoginPage() {
+            if (!this.isLoginPage()) return;
+
+            const urlParams = new URLSearchParams(window.location.search);
+            const wantsUrlFromParam = urlParams.get('wantsurl');
+            let storedTarget = null;
+            try { storedTarget = sessionStorage.getItem('moodle_toolkit_target_after_login'); } catch (e) { /* noop */ }
+            const target = storedTarget || wantsUrlFromParam;
+
+            if (target) {
+                if (!storedTarget) {
+                    try { sessionStorage.setItem('moodle_toolkit_target_after_login', target); } catch (e) { /* noop */ }
+                }
+
+                // Asegurar que el formulario de login tenga el campo wantsurl
+                document.querySelectorAll('form').forEach(form => {
+                    const action = form.getAttribute('action') || '';
+                    if (action.includes('login') || form.id === 'login') {
+                        let input = form.querySelector('input[name="wantsurl"]');
+                        if (!input) {
+                            input = document.createElement('input');
+                            input.type = 'hidden';
+                            input.name = 'wantsurl';
+                            form.appendChild(input);
+                        }
+                        input.value = target;
+                    }
+                });
+
+                // Si hay enlaces o botones de SSO (Office 365, Google, etc.), anexar el parámetro wantsurl
+                document.querySelectorAll('a[href*="/auth/"], a[href*="login"]').forEach(link => {
+                    try {
+                        const u = new URL(link.href, window.location.href);
+                        if (!u.searchParams.has('wantsurl')) {
+                            u.searchParams.set('wantsurl', target);
+                            link.href = u.toString();
+                        }
+                    } catch (e) { /* noop */ }
+                });
+            }
+        },
+
+        handlePostLoginRedirect() {
+            if (!this.isMoodle() || this.isLoginPage()) return;
+            if (!this.isLoggedIn()) return;
+
+            let target = null;
+            try { target = sessionStorage.getItem('moodle_toolkit_target_after_login'); } catch (e) { /* noop */ }
+            if (!target) return;
+
+            // Limpiar la clave almacenada para evitar cualquier bucle
+            try { sessionStorage.removeItem('moodle_toolkit_target_after_login'); } catch (e) { /* noop */ }
+
+            try {
+                const targetObj = new URL(target, window.location.href);
+                const currentObj = new URL(window.location.href);
+
+                const isSamePage = (targetObj.origin === currentObj.origin) &&
+                    (targetObj.pathname === currentObj.pathname) &&
+                    (targetObj.search === currentObj.search);
+
+                if (!isSamePage) {
+                    console.log(`⚡ Moodle Toolkit | Sesión iniciada. Redirigiendo a la URL solicitada: ${target}`);
+                    window.location.replace(target);
+                }
+            } catch (e) {
+                if (window.location.href !== target) {
+                    window.location.replace(target);
+                }
+            }
+        },
+
         run() {
             if (!this.isMoodle()) return;
+
+            if (this.isLoginPage()) {
+                if (document.readyState === 'complete' || document.readyState === 'interactive') {
+                    this.handleLoginPage();
+                } else {
+                    window.addEventListener('load', () => this.handleLoginPage());
+                }
+                return;
+            }
+
             const doCheck = () => {
-                if (this.checkSession()) this.redirect();
+                this.handlePostLoginRedirect();
+                if (this.checkSession()) {
+                    this.redirect(this.getTargetUrl());
+                }
             };
-            if (document.readyState === 'complete' || document.readyState === 'interactive') {
-                setTimeout(doCheck, 300);
-            } else {
-                window.addEventListener('load', () => setTimeout(doCheck, 300));
+
+            doCheck();
+            if (document.readyState !== 'complete') {
+                window.addEventListener('load', () => setTimeout(doCheck, 150));
             }
         }
     };

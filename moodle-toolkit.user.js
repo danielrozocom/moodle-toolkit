@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Moodle Toolkit (Encuestas / Moodle / SCORM / Quiz)
 // @namespace   http://tampermonkey.net/
-// @version     7.8
+// @version     8.0
 // @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Copiador y Descargador de MP3.
 // @author      Daniel Josue Rozo Vargas - www.danielrozo.com
 // @icon        https://moodle.org/favicon.ico
@@ -708,6 +708,12 @@
                 const qtext = qEl.querySelector('.qtext') || qEl.querySelector('.content .formulation');
                 if (!qtext) return '';
                 const clone = qtext.cloneNode(true);
+                clone.querySelectorAll('script[type*="math/tex"]').forEach(sc => {
+                    const span = document.createElement('span');
+                    span.textContent = ` ${sc.textContent} `;
+                    sc.replaceWith(span);
+                });
+                clone.querySelectorAll('.MathJax, .MathJax_Preview, .mjx-chtml, mjx-container').forEach(el => el.remove());
                 clone.querySelectorAll('.accesshide, .sr-only, select, input, script, style').forEach(el => el.remove());
                 clone.querySelectorAll('img').forEach(img => {
                     const alt = img.getAttribute('alt') || img.src.split('/').pop().split('?')[0];
@@ -723,6 +729,12 @@
             cleanOptionText(optEl) {
                 if (!optEl) return '';
                 const clone = optEl.cloneNode(true);
+                clone.querySelectorAll('script[type*="math/tex"]').forEach(sc => {
+                    const span = document.createElement('span');
+                    span.textContent = ` ${sc.textContent} `;
+                    sc.replaceWith(span);
+                });
+                clone.querySelectorAll('.MathJax, .MathJax_Preview, .mjx-chtml, mjx-container').forEach(el => el.remove());
                 clone.querySelectorAll('input, .answernumber, .icon, .feedback, .sr-only, .accesshide, .tk-badge-wrong, .tk-badge-correct, .tk-badge-review-correct, .tk-badge-review-incorrect, script, style').forEach(el => el.remove());
                 let raw = clone.innerText || clone.textContent || '';
                 raw = raw.replace(/^[a-e0-9][.)\-]\s*/i, '');
@@ -772,7 +784,7 @@
                 return null;
             },
 
-            getInputFeedbackState(el, qEl) {
+            getInputFeedbackState(el, qEl, allowQuestionFallback = true) {
                 const next = el.nextElementSibling;
                 if (next) {
                     if (next.querySelector('.text-success, .fa-check, img[src*="check"], [title*="correct" i]') ||
@@ -785,8 +797,12 @@
                     }
                 }
 
-                const container = el.closest('.form-check, tr, p, li, .r0, .r1, .control, .feedbackspan, div') || el.parentElement;
-                if (container) {
+                const rawContainer = el.closest('div[class*="r"], .form-check, tr, p, li, .control, .feedbackspan') || el.parentElement;
+                const container = (rawContainer && !rawContainer.classList.contains('answer') && !rawContainer.classList.contains('que'))
+                    ? rawContainer
+                    : el.parentElement;
+
+                if (container && !container.classList.contains('answer') && !container.classList.contains('que')) {
                     const icons = container.querySelectorAll('.icon, i, img, .feedbackspan, span[class*="feedback"]');
                     for (const icon of icons) {
                         const html = icon.outerHTML || '';
@@ -803,9 +819,11 @@
                     }
                 }
 
-                const qState = this.isQuestionCorrect(qEl);
-                if (qState === true) return 'correct';
-                if (qState === false) return 'incorrect';
+                if (allowQuestionFallback) {
+                    const qState = this.isQuestionCorrect(qEl);
+                    if (qState === true) return 'correct';
+                    if (qState === false) return 'incorrect';
+                }
 
                 return null;
             },
@@ -834,14 +852,21 @@
                 const { key, subId } = this.getBlankKey(el, index);
 
                 if (qRecord.blanks[key]) return qRecord.blanks[key];
-                if (subId && qRecord.blanks[subId]) return qRecord.blanks[subId];
-                if (qRecord.blanks[index]) return qRecord.blanks[index];
-                if (qRecord.blanks[`idx_${index}`]) return qRecord.blanks[`idx_${index}`];
 
                 for (const b of Object.values(qRecord.blanks)) {
-                    if (b.index === index) return b;
-                    if (subId && b.subId === subId) return b;
-                    if (key && b.key && (b.key.includes(key) || key.includes(b.key))) return b;
+                    if (key && b.key && this.matchText(key, b.key)) return b;
+                }
+
+                // Solo usar coincidencia posicional si la clave de texto está vacía (para no mezclar filas barajadas)
+                if (!key || key.startsWith('idx_')) {
+                    if (subId && qRecord.blanks[subId]) return qRecord.blanks[subId];
+                    if (qRecord.blanks[index]) return qRecord.blanks[index];
+                    if (qRecord.blanks[`idx_${index}`]) return qRecord.blanks[`idx_${index}`];
+
+                    for (const b of Object.values(qRecord.blanks)) {
+                        if (b.index === index) return b;
+                        if (subId && b.subId === subId) return b;
+                    }
                 }
                 return null;
             },
@@ -876,7 +901,7 @@
                 return {};
             },
 
-            saveQuizData(quizId, questionResults) {
+            saveQuizData(quizId, questionResults, replaceCorrect = false) {
                 const storageKey = `${this.storagePrefix}${quizId}`;
                 let data = this.getQuizData(quizId);
                 if (!data.questions) data.questions = {};
@@ -892,11 +917,19 @@
                     const qRecord = data.questions[res.key];
                     if (!qRecord.blanks) qRecord.blanks = {};
 
-                    (res.correct || []).forEach(c => {
-                        if (!qRecord.correct.includes(c)) qRecord.correct.push(c);
-                        const idx = qRecord.incorrect.indexOf(c);
-                        if (idx !== -1) qRecord.incorrect.splice(idx, 1);
-                    });
+                    if ((replaceCorrect || res.isSingleChoice) && (res.correct || []).length > 0) {
+                        qRecord.correct = [...res.correct];
+                        res.correct.forEach(c => {
+                            const idx = qRecord.incorrect.indexOf(c);
+                            if (idx !== -1) qRecord.incorrect.splice(idx, 1);
+                        });
+                    } else {
+                        (res.correct || []).forEach(c => {
+                            if (!qRecord.correct.includes(c)) qRecord.correct.push(c);
+                            const idx = qRecord.incorrect.indexOf(c);
+                            if (idx !== -1) qRecord.incorrect.splice(idx, 1);
+                        });
+                    }
 
                     (res.incorrect || []).forEach(inc => {
                         if (!qRecord.incorrect.includes(inc) && !qRecord.correct.includes(inc)) {
@@ -926,11 +959,11 @@
                 });
 
                 localStorage.setItem(storageKey, JSON.stringify(data));
-                this.updateGlobalIndex(questionResults);
+                this.updateGlobalIndex(questionResults, replaceCorrect);
                 return data;
             },
 
-            updateGlobalIndex(questionResults) {
+            updateGlobalIndex(questionResults, replaceCorrect = false) {
                 try {
                     let globalData = JSON.parse(localStorage.getItem(this.globalIndexKey) || '{}');
                     questionResults.forEach(res => {
@@ -939,11 +972,19 @@
                         const g = globalData[res.key];
                         if (!g.blanks) g.blanks = {};
 
-                        (res.correct || []).forEach(c => {
-                            if (!g.correct.includes(c)) g.correct.push(c);
-                            const idx = g.incorrect.indexOf(c);
-                            if (idx !== -1) g.incorrect.splice(idx, 1);
-                        });
+                        if ((replaceCorrect || res.isSingleChoice) && (res.correct || []).length > 0) {
+                            g.correct = [...res.correct];
+                            res.correct.forEach(c => {
+                                const idx = g.incorrect.indexOf(c);
+                                if (idx !== -1) g.incorrect.splice(idx, 1);
+                            });
+                        } else {
+                            (res.correct || []).forEach(c => {
+                                if (!g.correct.includes(c)) g.correct.push(c);
+                                const idx = g.incorrect.indexOf(c);
+                                if (idx !== -1) g.incorrect.splice(idx, 1);
+                            });
+                        }
                         (res.incorrect || []).forEach(inc => {
                             if (!g.incorrect.includes(inc) && !g.correct.includes(inc)) {
                                 g.incorrect.push(inc);
@@ -981,8 +1022,9 @@
             matchText(a, b) {
                 if (!a || !b) return false;
                 if (a === b) return true;
-                if (a.length > 15 && b.length > 15) {
-                    if (a.includes(b) || b.includes(a)) return true;
+                if (a.length > 20 && b.length > 20) {
+                    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+                    if (ratio >= 0.8 && (a.includes(b) || b.includes(a))) return true;
                 }
                 return false;
             },
@@ -992,13 +1034,14 @@
                 const cleanOpt = this.normalizeText(optText);
                 const cleanTarget = this.normalizeText(targetText);
                 if (cleanOpt === cleanTarget) return true;
-                if (cleanOpt.length > 5 && cleanTarget.length > 5) {
-                    if (cleanOpt.includes(cleanTarget) || cleanTarget.includes(cleanOpt)) return true;
+                if (cleanOpt.length > 8 && cleanTarget.length > 8) {
+                    const ratio = Math.min(cleanOpt.length, cleanTarget.length) / Math.max(cleanOpt.length, cleanTarget.length);
+                    if (ratio >= 0.82 && (cleanOpt.includes(cleanTarget) || cleanTarget.includes(cleanOpt))) return true;
                 }
                 return false;
             },
 
-            scanReviewPage() {
+            scanReviewPage(isManualRescan = false) {
                 const quizId = this.getQuizId();
                 const questionEls = document.querySelectorAll('.que');
                 if (questionEls.length === 0) return { correctCount: 0, incorrectCount: 0 };
@@ -1022,13 +1065,15 @@
 
                     // 1. SCAN RADIOS & CHECKBOXES
                     const inputs = Array.from(qEl.querySelectorAll('.answer input[type="radio"], .answer input[type="checkbox"]'));
+                    const isSingleChoice = inputs.some(i => i.type === 'radio') && !inputs.some(i => i.type === 'checkbox');
                     inputs.forEach(input => {
                         const row = input.closest('div[class*="r"], .form-check, li, tr') || input.parentElement;
                         const optText = this.cleanOptionText(row || input.parentElement);
                         if (!optText) return;
 
                         const isChecked = input.checked || input.hasAttribute('checked');
-                        const state = this.getInputFeedbackState(input, qEl);
+                        // Solo usar fallback a estado general de la pregunta si la opción fue marcada por el usuario
+                        const state = this.getInputFeedbackState(input, qEl, isChecked);
 
                         if (state === 'correct') {
                             correctList.add(optText);
@@ -1036,15 +1081,6 @@
                         } else if (state === 'incorrect') {
                             incorrectList.add(optText);
                             this.markReviewOptionUI(row, 'incorrect');
-                        } else if (isChecked) {
-                            const isCorrect = this.isQuestionCorrect(qEl);
-                            if (isCorrect === true) {
-                                correctList.add(optText);
-                                this.markReviewOptionUI(row, 'correct');
-                            } else if (isCorrect === false) {
-                                incorrectList.add(optText);
-                                this.markReviewOptionUI(row, 'incorrect');
-                            }
                         }
                     });
 
@@ -1121,11 +1157,12 @@
                         key: qKey,
                         correct: Array.from(correctList),
                         incorrect: Array.from(incorrectList),
-                        blanks: blanks
+                        blanks: blanks,
+                        isSingleChoice: isSingleChoice
                     });
                 });
 
-                const savedData = this.saveQuizData(quizId, results);
+                const savedData = this.saveQuizData(quizId, results, isManualRescan);
                 this.updatePanelReviewStats(savedData);
                 return { correctCount: totalCorrect, incorrectCount: totalIncorrect };
             },
@@ -1199,19 +1236,25 @@
 
                     // 1. APPLY RADIOS & CHECKBOXES
                     const inputs = Array.from(qEl.querySelectorAll('.answer input[type="radio"], .answer input[type="checkbox"]'));
-                    inputs.forEach(input => {
+                    const isSingleChoice = inputs.some(i => i.type === 'radio') && !inputs.some(i => i.type === 'checkbox');
+                    const parsedInputs = inputs.map(input => {
                         const row = input.closest('div[class*="r"], .form-check, li, tr') || input.parentElement;
                         const optText = this.cleanOptionText(row || input.parentElement);
-                        if (!optText) return;
+                        return { input, row, optText };
+                    }).filter(item => item.optText);
 
+                    const matchedCorrect = parsedInputs.filter(item => correct.some(c => this.matchOption(item.optText, c)));
+                    // Si es selección única (radio) pero hay múltiples coincidencias (datos corruptos de versiones previas), no autoseleccionar al azar
+                    const safeToAutoSelect = !isSingleChoice || matchedCorrect.length === 1;
+
+                    parsedInputs.forEach(({ input, row, optText }) => {
                         const isWrong = incorrect.some(inc => this.matchOption(optText, inc));
-                        if (isWrong) {
+                        if (isWrong && !(safeToAutoSelect && matchedCorrect.some(m => m.input === input))) {
                             this.markOptionIncorrect(row, input);
                             struckCount++;
                         }
 
-                        const isCorrect = correct.some(c => this.matchOption(optText, c));
-                        if (isCorrect) {
+                        if (safeToAutoSelect && matchedCorrect.some(m => m.input === input)) {
                             this.markOptionCorrectAndSelect(row, input);
                             filledCount++;
                         }
@@ -2549,7 +2592,7 @@
                 const rescanBtn = document.getElementById('btn-tk-quiz-rescan');
                 if (rescanBtn) {
                     rescanBtn.onclick = () => {
-                        const res = QuizModule.scanReviewPage();
+                        const res = QuizModule.scanReviewPage(true);
                         alert(`🧠 Revisión analizada:\n- ${res.correctCount} respuestas correctas guardadas\n- ${res.incorrectCount} opciones incorrectas registradas`);
                     };
                 }

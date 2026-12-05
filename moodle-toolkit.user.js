@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Moodle Toolkit (Encuestas / Moodle / SCORM / Quiz)
 // @namespace   http://tampermonkey.net/
-// @version     8.1
+// @version     8.2
 // @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Simulador de Notas, Copiador y Descargador de MP3.
 // @author      Daniel Josue Rozo Vargas - www.danielrozo.com
 // @icon        https://moodle.org/favicon.ico
@@ -2187,6 +2187,7 @@
         };
 
         const GradeSimulatorModule = {
+            storageKey: 'moodle_toolkit_grade_sim_enabled',
             items: [],
             totalRow: null,
             totalGradeCell: null,
@@ -2194,6 +2195,41 @@
             courseMin: 0,
             courseMax: 50,
             initialized: false,
+
+            isEnabled() {
+                try { return localStorage.getItem(this.storageKey) === 'true'; } catch (e) { return false; }
+            },
+
+            setEnabled(enabled) {
+                try { localStorage.setItem(this.storageKey, enabled ? 'true' : 'false'); } catch (e) { /* noop */ }
+                const controls = document.getElementById('tk-grade-sim-controls');
+                const offMsg = document.getElementById('tk-grade-sim-off-msg');
+                if (controls) controls.style.display = enabled ? 'block' : 'none';
+                if (offMsg) offMsg.style.display = enabled ? 'none' : 'block';
+
+                if (enabled) {
+                    this.init();
+                } else {
+                    this.disable();
+                }
+            },
+
+            disable() {
+                if (!this.initialized) return;
+                this.items.forEach(item => {
+                    if (item.gradeCell && item.gradeCell.dataset.tkOrigHtml !== undefined) {
+                        item.gradeCell.innerHTML = item.gradeCell.dataset.tkOrigHtml;
+                    }
+                    if (item.contribCell && item.contribCell.dataset.tkOrigHtml !== undefined) {
+                        item.contribCell.innerHTML = item.contribCell.dataset.tkOrigHtml;
+                    }
+                });
+                if (this.totalGradeCell && this.totalOrigHtml) {
+                    this.totalGradeCell.innerHTML = this.totalOrigHtml;
+                }
+                this.items = [];
+                this.initialized = false;
+            },
 
             parseNum(text) {
                 if (!text) return null;
@@ -2315,6 +2351,7 @@
                         max: range.max,
                         origGrade,
                         input,
+                        gradeCell,
                         contribCell
                     };
 
@@ -2641,6 +2678,21 @@
                     }
                     #moodle-toolkit-panel .tk-timer span { font-variant-numeric: tabular-nums; }
                     #moodle-toolkit-panel .tk-header-actions { display: flex; gap: 4px; }
+                    #moodle-toolkit-panel .tk-switch {
+                        position: relative; display: inline-block; width: 34px; height: 20px; flex-shrink: 0;
+                    }
+                    #moodle-toolkit-panel .tk-switch input { opacity: 0; width: 0; height: 0; }
+                    #moodle-toolkit-panel .tk-slider {
+                        position: absolute; cursor: pointer; inset: 0; background: #cbd5e1;
+                        border-radius: 999px; transition: background .2s ease;
+                    }
+                    #moodle-toolkit-panel .tk-slider::before {
+                        content: ""; position: absolute; height: 14px; width: 14px; left: 3px; bottom: 3px;
+                        background: #ffffff; border-radius: 50%; transition: transform .2s ease;
+                        box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+                    }
+                    #moodle-toolkit-panel .tk-switch input:checked + .tk-slider { background: #16a34a; }
+                    #moodle-toolkit-panel .tk-switch input:checked + .tk-slider::before { transform: translateX(14px); }
                     #moodle-toolkit-panel.tk-minimized .tk-body { display: none; }
                     #moodle-toolkit-panel.tk-minimized { cursor: pointer; }
                     #moodle-toolkit-panel.tk-minimized:hover { border-color: #64748b; }
@@ -2846,23 +2898,37 @@
                 }
 
                 if (flags.isGradeReport) {
+                    const isSimEnabled = GradeSimulatorModule.isEnabled();
                     html += `
                         <div class="tk-section" style="border-top:none; padding-top:0;">
-                            <label class="tk-label">${this.Icons.checkCircle} Simulador de Definitiva</label>
-                            <div id="tk-grade-sim-summary" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:8px 10px; margin-bottom:8px;">
-                                Cargando calificaciones...
+                            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+                                <label class="tk-label" style="margin-bottom:0; display:flex; align-items:center; gap:5px;">
+                                    ${this.Icons.checkCircle} Simulador de Notas
+                                </label>
+                                <label class="tk-switch" title="Habilitar o deshabilitar simulador">
+                                    <input type="checkbox" id="tk-sim-toggle" ${isSimEnabled ? 'checked' : ''} />
+                                    <span class="tk-slider"></span>
+                                </label>
                             </div>
-                            <div class="tk-row" style="align-items:center; margin-bottom:6px;">
-                                <span style="font-size:11px; color:#64748b; white-space:nowrap;">Meta definitiva:</span>
-                                <input id="tk-sim-target" type="number" step="0.5" value="30" class="tk-select" style="height:30px; font-size:12px; text-align:center;" />
+                            <div id="tk-grade-sim-off-msg" style="display:${isSimEnabled ? 'none' : 'block'}; font-size:11px; color:#64748b; line-height:1.4;">
+                                Activa el switch para editar notas en la tabla y simular tu definitiva.
                             </div>
-                            <div class="tk-row" style="margin-bottom:6px;">
-                                <input id="tk-sim-fill-val" type="number" step="0.5" value="40" class="tk-select" style="height:32px; font-size:12px; text-align:center;" />
-                                <button id="btn-tk-sim-fill" class="tk-btn tk-btn-primary" style="width:auto; height:32px; padding:0 10px; font-size:12px;">Llenar vacías</button>
+                            <div id="tk-grade-sim-controls" style="display:${isSimEnabled ? 'block' : 'none'};">
+                                <div id="tk-grade-sim-summary" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:8px 10px; margin-bottom:8px;">
+                                    Cargando calificaciones...
+                                </div>
+                                <div class="tk-row" style="align-items:center; margin-bottom:6px;">
+                                    <span style="font-size:11px; color:#64748b; white-space:nowrap;">Meta definitiva:</span>
+                                    <input id="tk-sim-target" type="number" step="0.5" value="30" class="tk-select" style="height:30px; font-size:12px; text-align:center;" />
+                                </div>
+                                <div class="tk-row" style="margin-bottom:6px;">
+                                    <input id="tk-sim-fill-val" type="number" step="0.5" value="40" class="tk-select" style="height:32px; font-size:12px; text-align:center;" />
+                                    <button id="btn-tk-sim-fill" class="tk-btn tk-btn-primary" style="width:auto; height:32px; padding:0 10px; font-size:12px;">Llenar vacías</button>
+                                </div>
+                                <button id="btn-tk-sim-reset" class="tk-btn tk-btn-outline" style="font-size:11px; height:28px;">
+                                    ${this.Icons.refresh} Restaurar notas reales
+                                </button>
                             </div>
-                            <button id="btn-tk-sim-reset" class="tk-btn tk-btn-outline" style="font-size:11px; height:28px;">
-                                ${this.Icons.refresh} Restaurar notas reales
-                            </button>
                         </div>`;
                 }
 
@@ -2907,6 +2973,13 @@
 
                 const gradeBtn = document.getElementById('btn-tk-grade');
                 if (gradeBtn) gradeBtn.onclick = () => GraderModule.execute();
+
+                const simToggle = document.getElementById('tk-sim-toggle');
+                if (simToggle) {
+                    simToggle.addEventListener('change', () => {
+                        GradeSimulatorModule.setEnabled(simToggle.checked);
+                    });
+                }
 
                 const simTargetInput = document.getElementById('tk-sim-target');
                 if (simTargetInput) {
@@ -3064,7 +3137,7 @@
                     }
                 }
 
-                if (flags.isGradeReport) {
+                if (flags.isGradeReport && GradeSimulatorModule.isEnabled()) {
                     GradeSimulatorModule.init();
                 }
 

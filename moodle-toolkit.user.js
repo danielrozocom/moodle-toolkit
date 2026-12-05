@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name        Moodle Toolkit (Encuestas / Moodle / SCORM / Quiz)
 // @namespace   http://tampermonkey.net/
-// @version     8.0
-// @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Copiador y Descargador de MP3.
+// @version     8.1
+// @description Herramientas inteligentes y adaptativas para Moodle (Virtual) y BanWeb (Tierra): Encuestas, SCORM, Auto-avance, Asistente de Quizzes/Exámenes, Simulador de Notas, Copiador y Descargador de MP3.
 // @author      Daniel Josue Rozo Vargas - www.danielrozo.com
 // @icon        https://moodle.org/favicon.ico
 // @match       https://virtual.unipiloto.edu.co/*
@@ -2186,6 +2186,299 @@
             }
         };
 
+        const GradeSimulatorModule = {
+            items: [],
+            totalRow: null,
+            totalGradeCell: null,
+            totalOrigHtml: '',
+            courseMin: 0,
+            courseMax: 50,
+            initialized: false,
+
+            parseNum(text) {
+                if (!text) return null;
+                const clean = text.replace(/[^\d.,-]/g, '').trim();
+                if (!clean || clean === '-' || clean === '–') return null;
+                const normalized = clean.includes(',') && !clean.includes('.')
+                    ? clean.replace(',', '.')
+                    : clean.replace(/,/g, '');
+                const n = parseFloat(normalized);
+                return isNaN(n) ? null : n;
+            },
+
+            parseRange(text) {
+                if (!text) return { min: 0, max: 50 };
+                const matches = text.match(/[\d.,]+/g);
+                if (matches && matches.length >= 2) {
+                    const min = this.parseNum(matches[0]) ?? 0;
+                    const max = this.parseNum(matches[1]) ?? 50;
+                    return { min, max: max > min ? max : 50 };
+                }
+                return { min: 0, max: 50 };
+            },
+
+            formatNum(num) {
+                return num.toFixed(2).replace('.', ',');
+            },
+
+            init() {
+                if (this.initialized) return;
+                const table = document.querySelector('table.user-grade');
+                if (!table) return;
+
+                const headerRow = table.querySelector('thead tr') || table.querySelector('tr');
+                if (!headerRow) return;
+
+                const headers = Array.from(headerRow.children).map(th => (th.innerText || '').toLowerCase().trim());
+                const weightIdx = headers.findIndex(h => h.includes('ponderaci') || h.includes('weight'));
+                const gradeIdx = headers.findIndex(h => (h.includes('calificaci') || h.includes('grade')) && !h.includes('item') && !h.includes('ítem'));
+                const rangeIdx = headers.findIndex(h => h.includes('rango') || h.includes('range'));
+                const contribIdx = headers.findIndex(h => h.includes('aporta') || h.includes('contribution'));
+
+                if (gradeIdx === -1 || weightIdx === -1) return;
+
+                this.items = [];
+                this.totalRow = null;
+                this.totalGradeCell = null;
+
+                const rows = Array.from(table.querySelectorAll('tbody tr, tr'));
+                rows.forEach(row => {
+                    if (row === headerRow) return;
+                    const cells = Array.from(row.children).filter(el => el.tagName === 'TH' || el.tagName === 'TD');
+                    if (cells.length <= gradeIdx) return;
+
+                    const firstCellText = (cells[0]?.innerText || '').toLowerCase();
+                    const isCourseTotal = row.classList.contains('coursetotal') ||
+                        firstCellText.includes('total del curso') ||
+                        firstCellText.includes('course total') ||
+                        firstCellText.includes('cálculo total');
+
+                    if (isCourseTotal) {
+                        this.totalRow = row;
+                        this.totalGradeCell = cells[gradeIdx];
+                        this.totalOrigHtml = this.totalGradeCell.innerHTML;
+                        if (rangeIdx !== -1 && cells[rangeIdx]) {
+                            const r = this.parseRange(cells[rangeIdx].innerText);
+                            this.courseMin = r.min;
+                            this.courseMax = r.max;
+                        }
+                        return;
+                    }
+
+                    if (row.classList.contains('cat') || row.classList.contains('baggb')) return;
+
+                    const weightVal = this.parseNum(cells[weightIdx]?.innerText);
+                    if (weightVal === null) return;
+
+                    const range = (rangeIdx !== -1 && cells[rangeIdx])
+                        ? this.parseRange(cells[rangeIdx].innerText)
+                        : { min: 0, max: 50 };
+
+                    const gradeCell = cells[gradeIdx];
+                    const contribCell = (contribIdx !== -1 && cells[contribIdx]) ? cells[contribIdx] : null;
+                    const origGrade = this.parseNum(gradeCell.innerText);
+
+                    gradeCell.dataset.tkOrigHtml = gradeCell.innerHTML;
+                    if (contribCell) contribCell.dataset.tkOrigHtml = contribCell.innerHTML;
+
+                    const input = document.createElement('input');
+                    input.type = 'number';
+                    input.className = 'tk-grade-sim-input';
+                    input.min = String(range.min);
+                    input.max = String(range.max);
+                    input.step = range.max <= 10 ? '0.1' : '0.5';
+                    input.placeholder = origGrade === null ? 'Pendiente' : '';
+                    if (origGrade !== null) input.value = String(origGrade);
+
+                    input.style.cssText = `
+                        width: 76px; height: 28px; padding: 2px 6px; border: 1.5px solid ${origGrade === null ? '#f59e0b' : '#cbd5e1'};
+                        border-radius: 6px; font-size: 13px; font-weight: 600; text-align: center;
+                        background: ${origGrade === null ? '#fffbeb' : '#ffffff'}; color: #0f172a;
+                        outline: none; transition: all 0.15s ease;
+                    `;
+
+                    const realHint = document.createElement('div');
+                    realHint.className = 'tk-grade-sim-hint';
+                    realHint.style.cssText = 'font-size: 10px; color: #64748b; margin-top: 2px; text-align: center;';
+                    realHint.textContent = origGrade !== null ? `Real: ${this.formatNum(origGrade)}` : 'Sin calificar';
+
+                    gradeCell.innerHTML = '';
+                    const wrap = document.createElement('div');
+                    wrap.style.cssText = 'display: inline-flex; flex-direction: column; align-items: center;';
+                    wrap.appendChild(input);
+                    wrap.appendChild(realHint);
+                    gradeCell.appendChild(wrap);
+
+                    const item = {
+                        weight: weightVal,
+                        min: range.min,
+                        max: range.max,
+                        origGrade,
+                        input,
+                        contribCell
+                    };
+
+                    input.addEventListener('input', () => {
+                        this.updateInputStyle(item);
+                        this.recalculate();
+                    });
+
+                    this.items.push(item);
+                });
+
+                if (this.items.length > 0) {
+                    this.initialized = true;
+                    const targetInput = document.getElementById('tk-sim-target');
+                    if (targetInput && !targetInput.dataset.tkEdited) {
+                        const passing = this.courseMin + 0.6 * (this.courseMax - this.courseMin);
+                        targetInput.value = Number.isInteger(passing) ? String(passing) : passing.toFixed(1);
+                        targetInput.max = String(this.courseMax);
+                        targetInput.min = String(this.courseMin);
+                    }
+                    const fillInput = document.getElementById('tk-sim-fill-val');
+                    if (fillInput && !fillInput.dataset.tkEdited) {
+                        const defaultFill = this.courseMax >= 10 ? 40 : 4;
+                        fillInput.value = String(defaultFill);
+                        fillInput.max = String(this.courseMax);
+                        fillInput.min = String(this.courseMin);
+                    }
+                    this.recalculate();
+                }
+            },
+
+            updateInputStyle(item) {
+                const raw = item.input.value.trim();
+                const val = raw === '' ? null : parseFloat(raw);
+                const isModified = val !== item.origGrade;
+                if (isModified) {
+                    item.input.style.borderColor = '#2563eb';
+                    item.input.style.backgroundColor = '#eff6ff';
+                } else if (val === null) {
+                    item.input.style.borderColor = '#f59e0b';
+                    item.input.style.backgroundColor = '#fffbeb';
+                } else {
+                    item.input.style.borderColor = '#cbd5e1';
+                    item.input.style.backgroundColor = '#ffffff';
+                }
+            },
+
+            recalculate() {
+                if (!this.initialized) return;
+
+                let totalContribPct = 0;
+                let totalWeight = 0;
+                let evaluatedWeight = 0;
+                let pendingWeight = 0;
+                let anyModified = false;
+
+                this.items.forEach(item => {
+                    const raw = item.input.value.trim();
+                    let val = raw === '' ? null : parseFloat(raw);
+                    if (val !== null && isNaN(val)) val = null;
+                    if (val !== item.origGrade) anyModified = true;
+
+                    totalWeight += item.weight;
+
+                    let contrib = 0;
+                    if (val !== null) {
+                        const clamped = Math.min(item.max, Math.max(item.min, val));
+                        contrib = ((clamped - item.min) / (item.max - item.min)) * item.weight;
+                        evaluatedWeight += item.weight;
+                    } else {
+                        pendingWeight += item.weight;
+                    }
+                    totalContribPct += contrib;
+
+                    if (item.contribCell) {
+                        if (anyModified || val !== item.origGrade) {
+                            item.contribCell.innerHTML = `<span style="font-weight:600; color:${val !== item.origGrade ? '#2563eb' : 'inherit'};">${this.formatNum(contrib)} %</span>`;
+                        } else if (item.contribCell.dataset.tkOrigHtml) {
+                            item.contribCell.innerHTML = item.contribCell.dataset.tkOrigHtml;
+                        }
+                    }
+                });
+
+                const denom = totalWeight > 100.5 ? totalWeight : 100;
+                const courseTotal = this.courseMin + (totalContribPct / denom) * (this.courseMax - this.courseMin);
+                const passingGrade = this.courseMin + 0.6 * (this.courseMax - this.courseMin);
+                const isPassing = courseTotal >= passingGrade;
+
+                if (this.totalGradeCell) {
+                    if (anyModified) {
+                        this.totalGradeCell.innerHTML = `
+                            <span style="font-weight:700; font-size:14px; color:${isPassing ? '#15803d' : '#dc2626'};">
+                                ${this.formatNum(courseTotal)}
+                            </span>
+                            <span style="background:#dbeafe; color:#1d4ed8; font-size:10px; padding:1px 6px; border-radius:4px; font-weight:600; margin-left:6px;">
+                                Simulada
+                            </span>`;
+                    } else if (this.totalOrigHtml) {
+                        this.totalGradeCell.innerHTML = this.totalOrigHtml;
+                    }
+                }
+
+                const summaryEl = document.getElementById('tk-grade-sim-summary');
+                if (summaryEl) {
+                    const targetInput = document.getElementById('tk-sim-target');
+                    const targetVal = targetInput ? parseFloat(targetInput.value) : passingGrade;
+                    const target = isNaN(targetVal) ? passingGrade : targetVal;
+
+                    let neededHtml = '';
+                    if (pendingWeight > 0) {
+                        const neededPct = ((target - this.courseMin) / (this.courseMax - this.courseMin)) * denom - totalContribPct;
+                        const neededGrade = this.courseMin + (neededPct / pendingWeight) * (this.courseMax - this.courseMin);
+                        if (neededGrade <= this.courseMin) {
+                            neededHtml = `<div style="color:#15803d; font-weight:600; margin-top:4px;">✅ Ya alcanzaste la meta (${this.formatNum(target)})</div>`;
+                        } else if (neededGrade > this.courseMax) {
+                            neededHtml = `<div style="color:#dc2626; font-weight:600; margin-top:4px;">⚠️ Necesitas <b>${this.formatNum(neededGrade)}</b> en lo pendiente (${this.formatNum(pendingWeight)}%) — supera el máximo (${this.courseMax})</div>`;
+                        } else {
+                            neededHtml = `<div style="color:#b45309; font-weight:600; margin-top:4px;">🎯 Necesitas <b>${this.formatNum(neededGrade)}</b> en lo pendiente (${this.formatNum(pendingWeight)}%)</div>`;
+                        }
+                    } else {
+                        neededHtml = `<div style="color:#475569; margin-top:4px;">ℹ️ No hay notas pendientes (100% evaluado/simulado).</div>`;
+                    }
+
+                    summaryEl.innerHTML = `
+                        <div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:4px;">
+                            <span style="font-size:12px; color:#64748b;">Definitiva:</span>
+                            <span style="font-size:18px; font-weight:700; color:${isPassing ? '#16a34a' : '#dc2626'};">
+                                ${this.formatNum(courseTotal)} <span style="font-size:12px; font-weight:500; color:#64748b;">/ ${this.courseMax}</span>
+                            </span>
+                        </div>
+                        <div style="font-size:11px; color:#64748b; display:flex; justify-content:space-between;">
+                            <span>Evaluado: <b>${this.formatNum(evaluatedWeight)}%</b></span>
+                            <span>Pendiente: <b>${this.formatNum(pendingWeight)}%</b></span>
+                        </div>
+                        <div style="font-size:11px; line-height:1.35;">${neededHtml}</div>
+                    `;
+                }
+            },
+
+            fillEmpty(val) {
+                const num = parseFloat(val);
+                if (isNaN(num)) return;
+                this.items.forEach(item => {
+                    if (item.input.value.trim() === '') {
+                        const clamped = Math.min(item.max, Math.max(item.min, num));
+                        item.input.value = String(clamped);
+                        this.updateInputStyle(item);
+                    }
+                });
+                this.recalculate();
+            },
+
+            reset() {
+                this.items.forEach(item => {
+                    item.input.value = item.origGrade !== null ? String(item.origGrade) : '';
+                    this.updateInputStyle(item);
+                    if (item.contribCell && item.contribCell.dataset.tkOrigHtml) {
+                        item.contribCell.innerHTML = item.contribCell.dataset.tkOrigHtml;
+                    }
+                });
+                this.recalculate();
+            }
+        };
+
         const PageDetector = {
             detect() {
                 if (isStandaloneMediaOrDocument()) {
@@ -2197,7 +2490,8 @@
                         isQuizReview: false,
                         isQuizAttempt: false,
                         isQuizView: false,
-                        isMoodleQuiz: false
+                        isMoodleQuiz: false,
+                        isGradeReport: false
                     };
                 }
 
@@ -2243,6 +2537,9 @@
 
                 const needsTimer = !isMoodleQuiz && !isActivityCompleted && hasExplicitTimeRequirement;
 
+                const isGradeReport = (currentUrl.includes('/grade/report/user/') || currentUrl.includes('/grade/report/')) &&
+                    document.querySelector('table.user-grade') !== null;
+
                 return {
                     needsTimer,
                     hasScorm,
@@ -2251,7 +2548,8 @@
                     isQuizReview,
                     isQuizAttempt,
                     isQuizView,
-                    isMoodleQuiz
+                    isMoodleQuiz,
+                    isGradeReport
                 };
             }
         };
@@ -2416,7 +2714,7 @@
                 const isMoodleOrBanWeb = window.location.hostname.includes('unipiloto.edu.co');
                 if (!isMoodleOrBanWeb || isStandaloneMediaOrDocument()) return;
 
-                if (!flags.isLessonPage && !flags.needsTimer && !flags.hasScorm && !flags.hasSurveys && !flags.isQuizReview && !flags.isQuizAttempt && !flags.isQuizView) return;
+                if (!flags.isLessonPage && !flags.needsTimer && !flags.hasScorm && !flags.hasSurveys && !flags.isQuizReview && !flags.isQuizAttempt && !flags.isQuizView && !flags.isGradeReport) return;
 
                 this.injectStyles();
 
@@ -2547,6 +2845,27 @@
                         </div>`;
                 }
 
+                if (flags.isGradeReport) {
+                    html += `
+                        <div class="tk-section" style="border-top:none; padding-top:0;">
+                            <label class="tk-label">${this.Icons.checkCircle} Simulador de Definitiva</label>
+                            <div id="tk-grade-sim-summary" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:8px 10px; margin-bottom:8px;">
+                                Cargando calificaciones...
+                            </div>
+                            <div class="tk-row" style="align-items:center; margin-bottom:6px;">
+                                <span style="font-size:11px; color:#64748b; white-space:nowrap;">Meta definitiva:</span>
+                                <input id="tk-sim-target" type="number" step="0.5" value="30" class="tk-select" style="height:30px; font-size:12px; text-align:center;" />
+                            </div>
+                            <div class="tk-row" style="margin-bottom:6px;">
+                                <input id="tk-sim-fill-val" type="number" step="0.5" value="40" class="tk-select" style="height:32px; font-size:12px; text-align:center;" />
+                                <button id="btn-tk-sim-fill" class="tk-btn tk-btn-primary" style="width:auto; height:32px; padding:0 10px; font-size:12px;">Llenar vacías</button>
+                            </div>
+                            <button id="btn-tk-sim-reset" class="tk-btn tk-btn-outline" style="font-size:11px; height:28px;">
+                                ${this.Icons.refresh} Restaurar notas reales
+                            </button>
+                        </div>`;
+                }
+
                 html += `</div>`;
                 panel.innerHTML = html;
                 if (localStorage.getItem('moodle_toolkit_minimized') === 'true' && !flags.isQuizAttempt && !flags.isQuizReview) {
@@ -2588,6 +2907,34 @@
 
                 const gradeBtn = document.getElementById('btn-tk-grade');
                 if (gradeBtn) gradeBtn.onclick = () => GraderModule.execute();
+
+                const simTargetInput = document.getElementById('tk-sim-target');
+                if (simTargetInput) {
+                    simTargetInput.addEventListener('input', () => {
+                        simTargetInput.dataset.tkEdited = 'true';
+                        GradeSimulatorModule.recalculate();
+                    });
+                }
+
+                const simFillInput = document.getElementById('tk-sim-fill-val');
+                if (simFillInput) {
+                    simFillInput.addEventListener('input', () => {
+                        simFillInput.dataset.tkEdited = 'true';
+                    });
+                }
+
+                const simFillBtn = document.getElementById('btn-tk-sim-fill');
+                if (simFillBtn) {
+                    simFillBtn.onclick = () => {
+                        const val = document.getElementById('tk-sim-fill-val')?.value;
+                        GradeSimulatorModule.fillEmpty(val);
+                    };
+                }
+
+                const simResetBtn = document.getElementById('btn-tk-sim-reset');
+                if (simResetBtn) {
+                    simResetBtn.onclick = () => GradeSimulatorModule.reset();
+                }
 
                 const rescanBtn = document.getElementById('btn-tk-quiz-rescan');
                 if (rescanBtn) {
@@ -2717,6 +3064,10 @@
                     }
                 }
 
+                if (flags.isGradeReport) {
+                    GradeSimulatorModule.init();
+                }
+
                 QuizModule.injectQuestionCopyButtons();
                 AudioModule.observe();
                 MatchingHelperModule.observe();
@@ -2729,7 +3080,7 @@
             }
         }
 
-        return { init, State, AutoAdvanceModule, QuizModule, AudioModule, MatchingHelperModule };
+        return { init, State, AutoAdvanceModule, QuizModule, AudioModule, MatchingHelperModule, GradeSimulatorModule };
     })();
 
     MoodleToolkit.init();
